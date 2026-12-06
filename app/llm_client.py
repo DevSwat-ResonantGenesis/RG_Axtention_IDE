@@ -50,7 +50,7 @@ async def fetch_user_byok_keys(user_id: str, auth_token: str = "") -> Dict[str, 
         return {}
     try:
         async with httpx.AsyncClient(timeout=5.0) as client:
-            resp = await client.get(f"{AUTH_URL}/api-keys/user/{user_id}")
+            resp = await client.get(f"{AUTH_URL}/api-keys/user/{user_id}", headers={"x-internal-service-key": os.getenv("AUTH_INTERNAL_SERVICE_KEY") or os.getenv("INTERNAL_SERVICE_KEY", "")})
             if resp.status_code == 200:
                 data = resp.json()
                 items = data.get("keys", []) if isinstance(data, dict) else data if isinstance(data, list) else []
