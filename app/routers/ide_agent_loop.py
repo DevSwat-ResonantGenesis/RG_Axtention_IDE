@@ -134,6 +134,12 @@ class AgentSession:
         self.active = True
         self.terminal_only_mode = False  # Terminal-only communication mode
         self.terminal_session_id: Optional[str] = None  # Terminal session for terminal-only mode
+        # Verified identity (set only when the request came through the gateway, which authenticates the user and
+        # strips client-sent identity headers). Server-side platform access requires it.
+        self.verified = False
+        self.org_id = user_id
+        self.role = "user"
+        self.last_user_text = ""
 
     def touch(self):
         self.last_activity = time.time()
@@ -469,8 +475,8 @@ def _build_tool_definitions() -> List[Dict[str, Any]]:
 
     # PLATFORM API
     tools.extend([
-        {"type": F, "function": {"name": "platform_api_search", "description": "Search 450+ DevSwat platform API endpoints.", "parameters": {"type": "object", "properties": {"query": {"type": "string"}, "category": {"type": "string"}}, "required": ["query"]}}},
-        {"type": F, "function": {"name": "platform_api_call", "description": "Call platform API endpoint.", "parameters": {"type": "object", "properties": {"method": {"type": "string"}, "path": {"type": "string"}, "body": {"type": "object"}}, "required": ["method", "path"]}}},
+        {"type": F, "function": {"name": "platform_api_search", "description": "Find Resonant Genesis platform endpoints (agents, runs, schedules, teams, webhooks, memory, notifications, profile, settings, credits). Search by keywords.", "parameters": {"type": "object", "properties": {"query": {"type": "string"}, "service": {"type": "string", "description": "optional: agents|memory|notifications|user|chat|billing|auth"}}, "required": ["query"]}}},
+        {"type": F, "function": {"name": "platform_api_call", "description": "Call a platform endpoint found with platform_api_search, as the signed-in user. GET runs immediately; POST/PUT/PATCH/DELETE change things: ask the user first and pass confirmed=true only after they say yes.", "parameters": {"type": "object", "properties": {"service": {"type": "string"}, "method": {"type": "string", "enum": ["GET", "POST", "PUT", "PATCH", "DELETE"]}, "path": {"type": "string"}, "query": {"type": "object"}, "body": {"type": "object"}, "confirmed": {"type": "boolean"}}, "required": ["service", "method", "path"]}}},
     ])
 
     # WORKFLOWS (.resonant/workflows/*.md)
@@ -533,7 +539,7 @@ def _select_tools(query: str) -> List[Dict[str, Any]]:
         names |= _NB_NAMES
     if re.search(r'\b(visuali[sz]|diagram|chart|svg|mermaid|image|icon|mockup)\b', q):
         names |= _VIS_NAMES
-    if re.search(r'\b(platform|api|endpoint|agent|team|workflow|billing|blockchain|marketplace|invariant|simulation|hash.?sphere)\b', q):
+    if re.search(r'\b(platform|api|endpoint|agents?|team|workflow|billing|credits?|schedules?|runs?|memory|memories|notifications?|webhooks?|marketplace|invariant|simulation|hash.?sphere)\b', q):
         names |= _PLAT_NAMES
     if len(q) > 200 or re.search(r'\b(build|create|implement|refactor|fix.*bug|debug)\b', q):
         names |= _PLAN_NAMES
@@ -1011,7 +1017,34 @@ async def _execute_server_side_tool(name: str, args: Dict[str, Any], session: Ag
         except Exception as e:
             return json.dumps({"error": f"Graph Janitor Agent failed: {str(e)}"})
 
+    if name in _PLAT_NAMES:
+        return await _platform_tool(name, args, session)
+
     return json.dumps({"error": f"Unknown server-side tool: {name}"})
+
+
+_CONFIRM = re.compile(r"^\W*(y|ya|yes|yeah|yep|sure|ok|okay|confirm(ed)?|do it|go ahead|go for it|please do|"
+                      r"create it|make it|delete it|run it|start it|stop it|let'?s do it|sounds good|correct)\b", re.I)
+
+
+async def _platform_tool(name: str, args: Dict[str, Any], session: "AgentSession") -> str:
+    """Full platform API access as the verified user (live OpenAPI catalog, forced identity, no admin/payments).
+    Changes need the user's explicit yes in their latest message (confirmed=true)."""
+    from . import platform_access as pa
+    try:
+        if name == "platform_api_search":
+            return json.dumps(await pa.search(args.get("query") or args.get("search") or "", args.get("service") or args.get("category")))
+        method = str(args.get("method") or "GET").upper()
+        if method != "GET" and not (args.get("confirmed") is True and _CONFIRM.match(session.last_user_text or "")):
+            return json.dumps({"not_done": "This changes the platform. Tell the user exactly what you will do and ask them "
+                                           "to confirm; call again with confirmed=true after they say yes."})
+        service = args.get("service") or "agents"
+        result = await pa.call(session, service, method, args.get("path", ""), args.get("query") or {}, args.get("body"))
+        return json.dumps(result, default=str)[:12000]
+    except pa.ToolError as e:
+        return json.dumps({"error": str(e)})
+    except Exception as e:
+        return json.dumps({"error": f"{type(e).__name__}: {str(e)[:200]}"})
 
 
 # ── Main agent stream endpoint ──
@@ -1046,6 +1079,10 @@ async def agent_stream(
 
     session = AgentSession(user_id, request_body.workspace_root)
     _sessions[session.id] = session
+    session.verified = request.headers.get("x-rg-via-gateway") == "1" and bool(request.headers.get("x-user-id"))
+    session.org_id = request.headers.get("x-org-id") or user_id
+    session.role = request.headers.get("x-user-role") or "user"
+    session.last_user_text = request_body.prompt or ""
 
     # Fetch user's BYOK keys
     user_keys = await fetch_user_byok_keys(user_id, auth_token)
@@ -1386,7 +1423,7 @@ async def agent_stream(
                         yield f"event: todo_list\ndata: {json.dumps({'todos': tc_args.get('todos', [])})}\n\n"
 
                     # Server-side tools: execute directly, don't send to client
-                    if tc_name in _SERVER_SIDE_TOOLS:
+                    if tc_name in _SERVER_SIDE_TOOLS or (tc_name in _PLAT_NAMES and session.verified):
                         yield f"event: execute_tool\ndata: {json.dumps({'session_id': session.id, 'tool_call_id': tc_id, 'name': tc_name, 'arguments': tc_args, 'server_side': True})}\n\n"
                         logger.info(f"Executing server-side tool: {tc_name} args={json.dumps(tc_args)[:200]}")
                         tool_result = await _execute_server_side_tool(tc_name, tc_args, session)
